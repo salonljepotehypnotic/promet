@@ -199,8 +199,33 @@ const FB_PATH = 'hypnotic';
 // Kad najnoviji uređaj objavi svoju verziju u bazu, stariji uređaji to vide i SAMI se
 // osvježe (novi kod) — kraj ere "svi moraju Ctrl+Shift+R". Ovo je ključ stabilnosti:
 // stari tab (stari kod) više ne može tiho prepisati/izbrisati podatke jer se prije toga ažurira.
-const APP_VERSION = 2026103001;
+const APP_VERSION = 2026120601;
 const __db = window.__firebaseDb || null;
+
+// ── PRIJAVA OSTAJE ZAPAMĆENA (vlasnica 2026-12: ostati prijavljen do odjave) ──
+// Sesija se čuva u localStorage (preživi zatvaranje taba/preglednika i odbacivanje taba na
+// mobitelu nakon neaktivnosti), a NE u sessionStorage koji se briše čim se tab zatvori.
+// Rok je dug i "klizni" (osvježava se pri svakom otvaranju) → normalna neaktivnost nikad ne
+// izbaci; jedini izlaz je ručna odjava. (Firebase prijava ionako traje LOCAL.)
+const SESSION_KEY = 'hypnotic_session';
+const SESSION_MAX_MS = 365*24*60*60*1000; // sigurnosni backstop: ~godina dana potpunog nekorištenja
+function readSession(){
+  try {
+    // fallback na staru sessionStorage kopiju = glatka migracija, bez jedne nepotrebne prijave
+    const raw = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
+    const s = JSON.parse(raw||'null');
+    if (s && s.salonId && (!s.expires || s.expires > Date.now())) return s;
+  } catch(e){}
+  return null;
+}
+function writeSession(salonId){
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify({ salonId, expires: Date.now()+SESSION_MAX_MS })); } catch(e){}
+  try { sessionStorage.removeItem(SESSION_KEY); } catch(e){} // makni staru sessionStorage kopiju
+}
+function clearSession(){
+  try { localStorage.removeItem(SESSION_KEY); } catch(e){}
+  try { sessionStorage.removeItem(SESSION_KEY); } catch(e){}
+}
 
 // Payment methods that count toward staff revenue (configurable by admin)
 const DEFAULT_PROMET_PAYMENTS = ['GOTOVINA','KARTICA','OSTALO-NE','IZ PAKETA','AKONTACIJA','POKLON BON-odrađeno'];
@@ -654,10 +679,7 @@ function LoginScreen({ data, onLogin }) {
 
   const tryLogin = () => {
     const proceed = () => {
-      sessionStorage.setItem('hypnotic_session', JSON.stringify({
-        salonId: isAdmin ? 'all' : selected,
-        expires: Date.now() + 8*60*60*1000
-      }));
+      writeSession(isAdmin ? 'all' : selected);
       onLogin(isAdmin ? 'all' : selected);
     };
     // Baza je zaključana Firebase pravilima → prijava zajedničkom lozinkom.
@@ -7780,19 +7802,21 @@ function App({ initialData }) {
   const [data,    setData]    = useState(()=>initialData||loadData());
   const [salonId, setSalonId] = useState(()=>{
     try {
-      const s=JSON.parse(sessionStorage.getItem('hypnotic_session')||'null');
-      if(s && s.expires > Date.now()) return s.salonId;
+      const s=readSession();
+      if(s) return s.salonId;
     } catch(e){}
     return null;
   });
   const [tab, setTab] = useState(()=>{
-    try { const s=JSON.parse(sessionStorage.getItem('hypnotic_session')||'null'); return s&&s.salonId==='all'?'financije':'unos'; }
+    try { const s=readSession(); return s&&s.salonId==='all'?'financije':'unos'; }
     catch(e){ return 'unos'; }
   });
   const refresh = useCallback(d=>setData(d),[]);
   // Admin kod se traži SVAKI put (ne pamti se) — vlasnica je izričito tako tražila.
   const [adminUnlocked, setAdminUnlocked] = useState(false);
-  const logout  = () => { try{sessionStorage.removeItem('hypnotic_session'); sessionStorage.removeItem('hyp_admin_unlock'); sessionStorage.removeItem('hypnotic_active_staff');}catch(e){} setAdminUnlocked(false); setSalonId(null); };
+  const logout  = () => { clearSession(); try{sessionStorage.removeItem('hyp_admin_unlock'); sessionStorage.removeItem('hypnotic_active_staff');}catch(e){} setAdminUnlocked(false); setSalonId(null); };
+  // Klizni rok: pri svakom otvaranju produži zapamćenu prijavu (aktivno korištenje → ostaje prijavljena do ručne odjave).
+  useEffect(()=>{ if(salonId) writeSession(salonId); }, [salonId]);
   // Prati je li uređaj stvarno prijavljen u (zaključanu) bazu — inače spremanje ne radi.
   const [dbAuthed, setDbAuthed] = useState(null); // null=nepoznato, true=prijavljen, false=NIJE
   const [fbStatus, setFbStatus] = useState('ok'); // 'ok' | 'error' — za prikaz crvenog bannera
