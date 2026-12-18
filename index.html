@@ -199,7 +199,7 @@ const FB_PATH = 'hypnotic';
 // Kad najnoviji uređaj objavi svoju verziju u bazu, stariji uređaji to vide i SAMI se
 // osvježe (novi kod) — kraj ere "svi moraju Ctrl+Shift+R". Ovo je ključ stabilnosti:
 // stari tab (stari kod) više ne može tiho prepisati/izbrisati podatke jer se prije toga ažurira.
-const APP_VERSION = 2026120601;
+const APP_VERSION = 2026121401;
 const __db = window.__firebaseDb || null;
 
 // ── PRIJAVA OSTAJE ZAPAMĆENA (vlasnica 2026-12: ostati prijavljen do odjave) ──
@@ -6608,6 +6608,95 @@ function Alati({ data, salonId, onRefresh, onSwitchTab }) {
   );
 }
 
+// [PRAKTIKANTICA-NA-PRIJAVI:POČETAK]
+// Djelatnica prijavljena u salon smije s ekrana „Tko unosi?" dodati PRAKTIKANTICU svog salona
+// (odluka vlasnice 12.12.2026.). Sve ostalo (djelatnice, uloge, drugi salon, brisanje) i dalje
+// uređuje samo administrator u Postavkama.
+const imeZaUsporedbu = n => String(n||'').toUpperCase().replace(/Đ/g,'D').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
+function ukljuciPraktikanticu(staff, ime, salonId, {id, at}){
+  const odgovor = (status, name, novi) => ({status, name, staff: novi||null});
+  if (!salonId || salonId==='all') return odgovor('salon', '');
+  const name = String(ime||'').replace(/\s+/g,' ').trim().toUpperCase();
+  if (!/^\p{L}[\p{L}'’.-]+( [\p{L}][\p{L}'’.-]+)+$/u.test(name)) return odgovor('ime', name);
+  const ista = (staff||[]).find(s => s && imeZaUsporedbu(s.name)===imeZaUsporedbu(name));
+  if (!ista) {
+    const nova = {id, name, role:'praktikantica', salonId,
+      roleHistory:[{role:'praktikantica', from:null, to:null, by:'salon:'+salonId, at, reason:'Dodano na prijavi u salon'}]};
+    return odgovor('dodana', name, [...(staff||[]), nova]);
+  }
+  const ovdje = !ista.salonId || ista.salonId===salonId;
+  if (ovdje && !ista.hidden) return odgovor('postoji', ista.name);
+  if (ovdje && ista.role==='praktikantica') return odgovor('vracena', ista.name, staff.map(s => s===ista ? {...s, hidden:false} : s));
+  return odgovor('maja', ista.name); // skrivena djelatnica ili osoba iz drugog salona
+}
+// Upis ide transakcijom nad popisom u BAZI, da zastarjeli uređaj ne prepiše tuđu izmjenu.
+async function spremiPraktikanticu({db, put, ime, salonId, id, at, cekaj=15000}){
+  const proba = ukljuciPraktikanticu([], ime, salonId, {id, at});
+  if (proba.status!=='dodana') return proba;
+  if (!db) return {status:'greska', name:proba.name, staff:null};
+  let r = null, sat;
+  try {
+    const upis = db.ref(put).transaction(cur => {
+      if (cur==null) { r = null; return null; } // popis još nije stigao → baza ponovi s pravim popisom
+      const popis = (Array.isArray(cur) ? cur : Object.values(cur)).filter(Boolean);
+      r = ukljuciPraktikanticu(popis, ime, salonId, {id, at});
+      return r.staff || undefined;
+    }, undefined, false);
+    const istek = new Promise(ok => { sat = setTimeout(() => ok('istek'), cekaj); });
+    const ishod = await Promise.race([upis, istek]);
+    if (ishod==='istek') return {status:'nepoznato', name:proba.name, staff:null};
+    if (!r || (r.staff && !ishod.committed)) return {status:'greska', name:proba.name, staff:null};
+    return r;
+  } catch(e) {
+    return {status:'greska', name:proba.name, staff:null};
+  } finally { clearTimeout(sat); }
+}
+// [PRAKTIKANTICA-NA-PRIJAVI:KRAJ]
+
+function DodajPraktikanticu({ salonId, salonIme }) {
+  const [otvoreno, setOtvoreno] = useState(false);
+  const [ime, setIme] = useState('');
+  const [radi, setRadi] = useState(false);
+  const brava = useRef(false); // dvostruki dodir ne smije poslati dvaput
+  const [poruka, setPoruka] = useState(null); // {ok, tekst}
+  const PORUKE = {
+    dodana:    n => [true,  `✓ ${n} je dodana. Njezino ime je sada na popisu.`],
+    vracena:   n => [true,  `✓ ${n} je ponovno na popisu.`],
+    postoji:   n => [true,  `${n} je već na popisu.`],
+    maja:      n => [false, `${n} je već upisana, ali nije na ovom popisu. Javi Maji.`],
+    ime:       () => [false, 'Upiši ime i prezime.'],
+    salon:     () => [false, 'Prvo se prijavi u salon.'],
+    nepoznato: () => [false, 'Baza ne odgovara. Provjeri internet i pogledaj je li ime na popisu prije novog pokušaja.'],
+    greska:    () => [false, 'Nije spremljeno. Provjeri internet pa pokušaj ponovno.'],
+  };
+  const dodaj = async () => {
+    if (brava.current) return;
+    brava.current = true; setRadi(true); setPoruka(null);
+    const r = await spremiPraktikanticu({db:__db, put:FB_PATH+'/staff', ime, salonId, id:uid(), at:new Date().toISOString()});
+    const [ok, tekst] = PORUKE[r.status](r.name);
+    brava.current = false; setRadi(false); setPoruka({ok, tekst});
+    if (ok) { setIme(''); setOtvoreno(false); }
+  };
+  const gumb = {padding:'12px 16px',borderRadius:12,fontSize:15,fontWeight:700,cursor:'pointer'};
+  return (
+    <div style={{width:'100%',maxWidth:460,marginTop:20,marginBottom:'auto'}}>
+      {poruka && <div role="status" style={{marginBottom:12,padding:'10px 14px',borderRadius:10,fontSize:14,lineHeight:1.45,textAlign:'center',background:poruka.ok?'#E8F5E9':'#FDECEA',color:poruka.ok?'#1B5E20':'#8E2A20'}}>{poruka.tekst}</div>}
+      {!otvoreno
+        ? <button onClick={()=>{setOtvoreno(true); setPoruka(null);}} style={{...gumb,width:'100%',background:'transparent',color:'#fff',border:'1.5px dashed rgba(255,255,255,0.5)'}}>+ Dodaj praktikanticu</button>
+        : <div style={{background:'rgba(255,255,255,0.08)',borderRadius:14,padding:16}}>
+            <label htmlFor="nova-praktikantica" style={{display:'block',color:'#fff',fontSize:14,fontWeight:700,marginBottom:8}}>Nova praktikantica, salon {salonIme}</label>
+            <input id="nova-praktikantica" value={ime} autoFocus autoComplete="off" placeholder="Ime i prezime" maxLength={60}
+              onChange={e=>setIme(e.target.value)} onKeyDown={e=>{ if(e.key==='Enter') dodaj(); }}
+              style={{width:'100%',padding:'12px 14px',border:'none',borderRadius:10,fontSize:16,marginBottom:12,background:'#fff',color:'#222'}}/>
+            <div style={{display:'flex',gap:10}}>
+              <button onClick={dodaj} disabled={radi} style={{...gumb,flex:1,border:'none',background:'#fff',color:'#222',opacity:radi?0.6:1}}>{radi?'Spremam…':'Dodaj'}</button>
+              <button onClick={()=>{setOtvoreno(false); setIme(''); setPoruka(null);}} disabled={radi} style={{...gumb,background:'transparent',color:'#fff',border:'1.5px solid rgba(255,255,255,0.5)'}}>Odustani</button>
+            </div>
+          </div>}
+    </div>
+  );
+}
+
 // ─── App root ─────────────────────────────────────────────────────────────
 // ─── Provjera današnjeg prometa — prikaz za DJELATNICU (samo ona + samo danas) ───
 // OGRANIČENO NA FRONTEND (Opcija A, odluka vlasnice 29.7.2026): identitet = PIN po djelatnici,
@@ -7996,8 +8085,8 @@ function App({ initialData }) {
 
       {/* Prijava djelatnice: tko unosi (vraća se ovamo nakon 2 min neaktivnosti) */}
       {salonId!=='all' && !activeStaff && (
-        <div style={{position:'fixed',inset:0,background:'rgba(26,26,46,0.97)',zIndex:2000,display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',padding:24}}>
-          <div style={{color:'#fff',fontSize:22,fontWeight:800,marginBottom:6}}>Tko unosi?</div>
+        <div style={{position:'fixed',inset:0,background:'rgba(26,26,46,0.97)',zIndex:2000,display:'flex',flexDirection:'column',alignItems:'center',overflowY:'auto',padding:24}}>
+          <div style={{color:'#fff',fontSize:22,fontWeight:800,marginTop:'auto',marginBottom:6}}>Tko unosi?</div>
           <div style={{color:'#bbb',fontSize:14,marginBottom:24,textAlign:'center',lineHeight:1.5}}>Odaberi svoje ime za nastavak.<br/>Nakon 2 min neaktivnosti aplikacija se vraća ovamo.</div>
           <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:12,width:'100%',maxWidth:460}}>
             {(data.staff||[]).filter(s=>(!s.salonId||s.salonId===salonId) && !s.hidden).map(s=>(
@@ -8007,6 +8096,7 @@ function App({ initialData }) {
               </button>
             ))}
           </div>
+          <DodajPraktikanticu salonId={salonId} salonIme={salonLabel}/>
         </div>
       )}
 
