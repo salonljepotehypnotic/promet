@@ -199,7 +199,7 @@ const FB_PATH = 'hypnotic';
 // Kad najnoviji uređaj objavi svoju verziju u bazu, stariji uređaji to vide i SAMI se
 // osvježe (novi kod) — kraj ere "svi moraju Ctrl+Shift+R". Ovo je ključ stabilnosti:
 // stari tab (stari kod) više ne može tiho prepisati/izbrisati podatke jer se prije toga ažurira.
-const APP_VERSION = 2026121401;
+const APP_VERSION = 2026121801;
 const __db = window.__firebaseDb || null;
 
 // ── PRIJAVA OSTAJE ZAPAMĆENA (vlasnica 2026-12: ostati prijavljen do odjave) ──
@@ -599,14 +599,16 @@ function hashPin(pin) {
 }
 
 // ─── Autocomplete ─────────────────────────────────────────────────────────
-function Autocomplete({ value, onChange, suggestions, placeholder, showPrice }) {
+function Autocomplete({ value, onChange, suggestions, placeholder, showPrice, showAll }) {
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
   const filtered = useMemo(() => {
+    // showAll: prazno polje ili već odabrano ime → dodir pokaže cijeli popis (zamjena jednim dodirom)
+    if (showAll && (value.length < 1 || suggestions.some(s => (s.name||s)===value))) return suggestions;
     if (value.length < 1) return [];
     const q = value.toLowerCase();
     return suggestions.filter(s => (s.name||s).toLowerCase().includes(q)).slice(0,10);
-  }, [value, suggestions]);
+  }, [value, suggestions, showAll]);
 
   const pick = s => { onChange(s); setOpen(false); };
 
@@ -614,7 +616,7 @@ function Autocomplete({ value, onChange, suggestions, placeholder, showPrice }) 
     <div className="ac-wrap">
       <input value={value}
         onChange={e => { onChange(e.target.value); setOpen(true); setHi(0); }}
-        onFocus={() => setOpen(true)}
+        onFocus={() => { setOpen(true); if (showAll) setHi(-1); }}
         onBlur={() => setTimeout(()=>setOpen(false), 200)}
         onKeyDown={e => {
           if (!open) return;
@@ -742,7 +744,7 @@ function LoginScreen({ data, onLogin }) {
 }
 
 // ─── Novi unos ────────────────────────────────────────────────────────────
-function NoviUnos({ data, salonId, onRefresh, activeStaff }) {
+function NoviUnos({ data, salonId, onRefresh }) {
   const salon = data.salons.find(s=>s.id===salonId) || data.salons[0];
   const clientNames = useMemo(() =>
     [...new Set(data.entries.filter(e=>!salonId||salonId==='all'||e.salon===salonId).map(e=>e.clientName).filter(Boolean))].sort(),
@@ -753,17 +755,13 @@ function NoviUnos({ data, salonId, onRefresh, activeStaff }) {
     (data.clients||[]).forEach(c => clientNameKeys(c).forEach(k => { if(!m[k]) m[k]=c; }));
     return m;
   }, [data.clients]);
-  const staffNames = useMemo(() =>
-    data.staff
-      .filter(s => salonId==='all' || !s.salonId || s.salonId==='all' || s.salonId===salonId)
-      .map(s=>s.name),
-  [data.staff, salonId]);
+  const staffOptions = useMemo(() => djelatniceSalona(data.staff, salonId), [data.staff, salonId]);
   const services   = useMemo(() => (data.services||[]).filter(s => !s.salonId || s.salonId === salonId), [data.services, salonId]);
   const payments   = useMemo(() => data.payments || [], [data.payments]);
 
   const [form, setForm] = useState({
     salon: salonId==='all' ? (data.salons[0]?.id||'savska') : salonId,
-    date: today(), clientName:'', staff: activeStaff||'',
+    date: today(), clientName:'', staff:'',
     service:'', price:'', discount:'0', quantity:'1', payment: payments[0]||'GOTOVINA', note:'',
     arrivalSource:'',
   });
@@ -780,8 +778,16 @@ function NoviUnos({ data, salonId, onRefresh, activeStaff }) {
   }, [form.price, form.quantity, form.discount]);
 
   const set = (k,v) => setForm(f=>({...f,[k]:v}));
-  // Kad se u "Tko unosi?" odabere cura, automatski popuni polje "Djelatnica" njezinim imenom.
-  useEffect(()=>{ if(activeStaff) setForm(f=>({...f, staff: activeStaff})); }, [activeStaff]);
+  // Nakon 2 min bez dodira isprazni samo ime djelatnice (ako unos nije započet), da idući
+  // unos ne ode pod imenom prethodne cure → po tom imenu se računaju promet i bonusi.
+  useEffect(() => {
+    let t;
+    const reset = () => { clearTimeout(t); t = setTimeout(()=>setForm(f => f.service ? f : {...f, staff:''}), 120000); };
+    const evs = ['pointerdown','keydown'];
+    evs.forEach(e=>window.addEventListener(e, reset, {passive:true}));
+    reset();
+    return () => { clearTimeout(t); evs.forEach(e=>window.removeEventListener(e, reset)); };
+  }, []);
 
   const handleService = (s) => {
     const name = s.name || s;
@@ -828,8 +834,7 @@ function NoviUnos({ data, salonId, onRefresh, activeStaff }) {
     // arrivalSource se ne sprema na unos prometa — samo na karton klijentice
     const { arrivalSource, ...formRest } = form;
     const entry = { id:uid(), ...formRest, clientId: client.id,
-      staff: (formRest.staff||'').trim() || activeStaff || '',
-      enteredBy: activeStaff || '',
+      staff: (nadjiDjelatnicu(data.staff, form.staff, salonId)||{}).name || (formRest.staff||'').trim(),
       price:parseFloat(form.price)||0, discount:parseFloat(form.discount)||0,
       quantity:parseFloat(form.quantity)||1, total, createdAt: new Date().toISOString() };
 
@@ -863,6 +868,9 @@ function NoviUnos({ data, salonId, onRefresh, activeStaff }) {
   const handleSave = () => {
     if (!form.clientName.trim()) { setToast({msg:'Unesite ime klijentice!',type:'error'}); return; }
     if (!form.service.trim())    { setToast({msg:'Odaberite uslugu!',type:'error'}); return; }
+    if (!nadjiDjelatnicu(data.staff, form.staff, salonId)) {
+      setToast({msg: form.staff.trim() ? `„${form.staff.trim()}” nije na popisu. Odaberi ime u polju Djelatnica.` : 'Odaberi djelatnicu!', type:'error'}); return;
+    }
     // Ako je ime NOVO (nema karton) → otvori prozor za izvor dolaska; inače spremi odmah
     const isNew = !clientByName[normName(form.clientName)];
     if (isNew) { setNewModal({source:'', phone:'', referrerId:''}); return; }
@@ -916,7 +924,7 @@ function NoviUnos({ data, salonId, onRefresh, activeStaff }) {
           <div className="form-group">
             <label>💆 Djelatnica</label>
             <Autocomplete value={form.staff} onChange={v=>handleStaff(typeof v==='string'?{name:v}:v)}
-              suggestions={data.staff.filter(s=>salonId==='all'||!s.salonId||s.salonId==='all'||s.salonId===salonId)} placeholder="Odaberite..." />
+              suggestions={staffOptions} placeholder="Odaberite..." showAll />
           </div>
           <div className="form-group">
             <label>✨ Usluga</label>
@@ -2999,13 +3007,13 @@ function Postavke({ data, onRefresh, salonId, onLogout }) {
   return (
     <div>
       {toast&&<Toast msg={toast.msg} type={toast.type} onDone={()=>setToast(null)}/>}
-      {!canEdit&&tab!=='staff'&&tab!=='services'&&tab!=='pins'&&<div style={{background:'#FFF9E6',border:'1.5px solid var(--gold)',borderRadius:10,padding:'12px 16px',marginBottom:16,fontSize:13,color:'#888'}}>
+      {!canEdit&&tab!=='staff'&&tab!=='services'&&tab!=='praktikantice'&&tab!=='pins'&&<div style={{background:'#FFF9E6',border:'1.5px solid var(--gold)',borderRadius:10,padding:'12px 16px',marginBottom:16,fontSize:13,color:'#888'}}>
         ⚠️ Samo administrator može mijenjati ove postavke. Prijavi se kao Administrator.
       </div>}
       <div style={{display:'flex',gap:8,marginBottom:16,flexWrap:'wrap'}}>
         {(isAdmin
           ? [['salons','🏢 Saloni'],['staff','👩 Djelatnice'],['services','✨ Usluge'],['promet','💰 Promet-plaćanja'],['loyalty','⭐ Bodovi'],['backup','💾 Backup/Uvoz']]
-          : [['services','✨ Usluge']]
+          : [['services','✨ Usluge'],['praktikantice','🎓 Praktikantice']]
         ).map(([k,l])=>(
           <button key={k} className={`btn btn-sm ${tab===k?'btn-primary':'btn-outline'}`}
             onClick={()=>setTab(k)}>{l}</button>
@@ -3068,10 +3076,12 @@ function Postavke({ data, onRefresh, salonId, onLogout }) {
         </div>
       )}
 
+      {tab==='praktikantice' && !isAdmin && <PraktikanticeSalona data={data} salonId={salonId}/>}
+
       {tab==='staff' && isAdmin && (
         <div className="card">
           <div className="card-title">👩 Djelatnice</div>
-          <p style={{fontSize:12,color:'#999',marginBottom:12}}>Klikni salon da promijeniš dodjelu. Klikni <strong>👁 vidljivo / 🚫 skriveno</strong> da odabereš tko se pojavljuje na ekranu „Tko unosi?" (bez brisanja).</p>
+          <p style={{fontSize:12,color:'#999',marginBottom:12}}>Klikni salon da promijeniš dodjelu. Klikni <strong>👁 vidljivo / 🚫 skriveno</strong> da odabereš čije se ime nudi u polju Djelatnica kod novog unosa (bez brisanja).</p>
           {data.staff.map(s=>{
             const salonColor = s.salonId==='savska'?'#9A6A3C':s.salonId==='dobojska'?'#C9A66B':'#888';
             const salonLabel = s.salonId==='savska'?'Savska':s.salonId==='dobojska'?'Dobojska':'Oba';
@@ -3111,7 +3121,7 @@ function Postavke({ data, onRefresh, salonId, onLogout }) {
                   ))}
                 </div>
                 <button onClick={()=>save({...data,staff:data.staff.map(x=>x.id===s.id?{...x,hidden:!x.hidden}:x)})}
-                  title={s.hidden?'Skriveno s ekrana "Tko unosi?" — klikni da prikažeš':'Prikazano na "Tko unosi?" — klikni da sakriješ'}
+                  title={s.hidden?'Ne nudi se kod novog unosa — klikni da prikažeš':'Nudi se kod novog unosa — klikni da sakriješ'}
                   style={{padding:'2px 8px',borderRadius:20,fontSize:11,fontWeight:600,cursor:'pointer',background:'transparent',
                     border:`1.5px solid ${s.hidden?'#E74C3C':'#27AE60'}`,color:s.hidden?'#E74C3C':'#27AE60'}}>
                   {s.hidden?'🚫 skriveno':'👁 vidljivo'}
@@ -3235,7 +3245,7 @@ function Postavke({ data, onRefresh, salonId, onLogout }) {
               const svcs = cats[cat];
               const form = getSvcForm(cat);
               return (
-                <div key={cat} style={{marginBottom:8,borderRadius:12,overflow:'hidden',border:'1.5px solid var(--border)'}}>
+                <div key={cat} style={{color:'var(--ink-text)',marginBottom:8,borderRadius:12,overflow:'hidden',border:'1.5px solid var(--border)'}}>
                   <div onClick={()=>toggleCat(cat)}
                     style={{display:'flex',alignItems:'center',gap:12,padding:'13px 18px',cursor:'pointer',
                             background:isOpen?'var(--teal-l)':'var(--card)',userSelect:'none'}}>
@@ -3453,7 +3463,7 @@ Tim Hypnotic salona`;
 }
 
 // ─── Klijentice (CRM) ────────────────────────────────────────────────────
-function Klijentice({ data, salonId, onRefresh, activeStaff }) {
+function Klijentice({ data, salonId, onRefresh }) {
   const [search, setSearch] = useState('');
   const [view, setView] = useState('all'); // all | inactive | leads | lojalnost | top
   const [inactiveDays, setInactiveDays] = useState(30);
@@ -3608,7 +3618,7 @@ function Klijentice({ data, salonId, onRefresh, activeStaff }) {
     if (!reason.trim()) { setToast({msg:'Ručna promjena bodova mora imati razlog.',type:'error'}); return; }
     const ledger = data.pointsLedger || [];
     const balanceAfter = pointsBalance(ledger, clientId) + d;
-    const entry = makeLedgerEntry({clientId, delta:d, reason:reason.trim(), kind:'manual', by: activeStaff || (salonId==='all'?'admin':salonId), balanceAfter});
+    const entry = makeLedgerEntry({clientId, delta:d, reason:reason.trim(), kind:'manual', by: salonId==='all'?'admin':salonId, balanceAfter});
     save({...data, pointsLedger:[...ledger, entry]});
     setPtDelta(''); setPtReason('');
     setToast({msg:`Bodovi ${d>0?'dodani':'oduzeti'}: ${d>0?'+':''}${d}`});
@@ -6608,91 +6618,124 @@ function Alati({ data, salonId, onRefresh, onSwitchTab }) {
   );
 }
 
-// [PRAKTIKANTICA-NA-PRIJAVI:POČETAK]
-// Djelatnica prijavljena u salon smije s ekrana „Tko unosi?" dodati PRAKTIKANTICU svog salona
-// (odluka vlasnice 12.12.2026.). Sve ostalo (djelatnice, uloge, drugi salon, brisanje) i dalje
-// uređuje samo administrator u Postavkama.
+// [PRAKTIKANTICE:POČETAK]
+// Salon u Postavkama smije uređivati PRAKTIKANTICE svog salona (odluka vlasnice 12. i 18.12.2026.).
+// Sve ostalo (djelatnice, uloge, drugi salon, brisanje) i dalje uređuje samo administrator.
 const imeZaUsporedbu = n => String(n||'').toUpperCase().replace(/Đ/g,'D').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
+const radiUSalonu = (s, salonId) => salonId==='all' || !s.salonId || s.salonId==='all' || s.salonId===salonId;
+// Koga nudi polje „Djelatnica” kod novog unosa.
+const djelatniceSalona = (staff, salonId) => (staff||[]).filter(s => s && !s.hidden && radiUSalonu(s, salonId));
+function nadjiDjelatnicu(staff, ime, salonId){
+  const trazeno = imeZaUsporedbu(ime);
+  return (trazeno && djelatniceSalona(staff, salonId).find(s => imeZaUsporedbu(s.name)===trazeno)) || null;
+}
+const ishodPopisa = (status, name, novi) => ({status, name, staff: novi||null});
 function ukljuciPraktikanticu(staff, ime, salonId, {id, at}){
-  const odgovor = (status, name, novi) => ({status, name, staff: novi||null});
-  if (!salonId || salonId==='all') return odgovor('salon', '');
+  if (!salonId || salonId==='all') return ishodPopisa('salon', '');
   const name = String(ime||'').replace(/\s+/g,' ').trim().toUpperCase();
-  if (!/^\p{L}[\p{L}'’.-]+( [\p{L}][\p{L}'’.-]+)+$/u.test(name)) return odgovor('ime', name);
+  if (!/^\p{L}[\p{L}'’.-]+( [\p{L}][\p{L}'’.-]+)+$/u.test(name)) return ishodPopisa('ime', name);
   const ista = (staff||[]).find(s => s && imeZaUsporedbu(s.name)===imeZaUsporedbu(name));
   if (!ista) {
     const nova = {id, name, role:'praktikantica', salonId,
-      roleHistory:[{role:'praktikantica', from:null, to:null, by:'salon:'+salonId, at, reason:'Dodano na prijavi u salon'}]};
-    return odgovor('dodana', name, [...(staff||[]), nova]);
+      roleHistory:[{role:'praktikantica', from:null, to:null, by:'salon:'+salonId, at, reason:'Dodano u Postavkama salona'}]};
+    return ishodPopisa('dodana', name, [...(staff||[]), nova]);
   }
-  const ovdje = !ista.salonId || ista.salonId===salonId;
-  if (ovdje && !ista.hidden) return odgovor('postoji', ista.name);
-  if (ovdje && ista.role==='praktikantica') return odgovor('vracena', ista.name, staff.map(s => s===ista ? {...s, hidden:false} : s));
-  return odgovor('maja', ista.name); // skrivena djelatnica ili osoba iz drugog salona
+  const ovdje = radiUSalonu(ista, salonId);
+  if (ovdje && !ista.hidden) return ishodPopisa('postoji', ista.name);
+  if (ovdje && ista.role==='praktikantica') return ishodPopisa('vracena', ista.name, staff.map(s => s===ista ? {...s, hidden:false} : s));
+  return ishodPopisa('maja', ista.name); // skrivena djelatnica ili osoba iz drugog salona
+}
+// Makni s popisa / vrati na popis. Ništa se ne briše: promet i obračuni ostaju.
+function prikaziPraktikanticu(staff, id, salonId, sakrij){
+  if (!salonId || salonId==='all') return ishodPopisa('salon', '');
+  const s = (staff||[]).find(x => x && x.id===id);
+  if (!s || s.role!=='praktikantica' || s.salonId!==salonId) return ishodPopisa('maja', s ? s.name : '');
+  return ishodPopisa(sakrij ? 'maknuta' : 'vracena', s.name, staff.map(x => x===s ? {...x, hidden:!!sakrij} : x));
 }
 // Upis ide transakcijom nad popisom u BAZI, da zastarjeli uređaj ne prepiše tuđu izmjenu.
-async function spremiPraktikanticu({db, put, ime, salonId, id, at, cekaj=15000}){
-  const proba = ukljuciPraktikanticu([], ime, salonId, {id, at});
-  if (proba.status!=='dodana') return proba;
-  if (!db) return {status:'greska', name:proba.name, staff:null};
+async function spremiPopis({db, put, izmjena, name, cekaj=15000}){
+  if (!db) return ishodPopisa('greska', name);
   let r = null, sat;
   try {
     const upis = db.ref(put).transaction(cur => {
       if (cur==null) { r = null; return null; } // popis još nije stigao → baza ponovi s pravim popisom
-      const popis = (Array.isArray(cur) ? cur : Object.values(cur)).filter(Boolean);
-      r = ukljuciPraktikanticu(popis, ime, salonId, {id, at});
+      r = izmjena((Array.isArray(cur) ? cur : Object.values(cur)).filter(Boolean));
       return r.staff || undefined;
     }, undefined, false);
     const istek = new Promise(ok => { sat = setTimeout(() => ok('istek'), cekaj); });
     const ishod = await Promise.race([upis, istek]);
-    if (ishod==='istek') return {status:'nepoznato', name:proba.name, staff:null};
-    if (!r || (r.staff && !ishod.committed)) return {status:'greska', name:proba.name, staff:null};
+    if (ishod==='istek') return ishodPopisa('nepoznato', name);
+    if (!r || (r.staff && !ishod.committed)) return ishodPopisa('greska', name);
     return r;
   } catch(e) {
-    return {status:'greska', name:proba.name, staff:null};
+    return ishodPopisa('greska', name);
   } finally { clearTimeout(sat); }
 }
-// [PRAKTIKANTICA-NA-PRIJAVI:KRAJ]
+async function spremiPraktikanticu({db, put, ime, salonId, id, at, cekaj}){
+  const proba = ukljuciPraktikanticu([], ime, salonId, {id, at});
+  if (proba.status!=='dodana') return proba;
+  return spremiPopis({db, put, cekaj, name:proba.name, izmjena: popis => ukljuciPraktikanticu(popis, ime, salonId, {id, at})});
+}
+const spremiPrikazPraktikantice = ({db, put, id, salonId, sakrij, name='', cekaj}) =>
+  spremiPopis({db, put, cekaj, name, izmjena: popis => prikaziPraktikanticu(popis, id, salonId, sakrij)});
+// [PRAKTIKANTICE:KRAJ]
 
-function DodajPraktikanticu({ salonId, salonIme }) {
-  const [otvoreno, setOtvoreno] = useState(false);
+function PraktikanticeSalona({ data, salonId }) {
   const [ime, setIme] = useState('');
   const [radi, setRadi] = useState(false);
   const brava = useRef(false); // dvostruki dodir ne smije poslati dvaput
   const [poruka, setPoruka] = useState(null); // {ok, tekst}
+  const salonIme = ((data.salons||[]).find(s=>s.id===salonId)||{}).name || 'salon';
   const PORUKE = {
-    dodana:    n => [true,  `✓ ${n} je dodana. Njezino ime je sada na popisu.`],
+    dodana:    n => [true,  `✓ ${n} je dodana. Sada je možeš odabrati kod novog unosa.`],
     vracena:   n => [true,  `✓ ${n} je ponovno na popisu.`],
+    maknuta:   n => [true,  `✓ ${n} je maknuta s popisa. Njezin dosadašnji promet ostaje.`],
     postoji:   n => [true,  `${n} je već na popisu.`],
-    maja:      n => [false, `${n} je već upisana, ali nije na ovom popisu. Javi Maji.`],
+    maja:      n => [false, `${n||'Ovu osobu'} može urediti samo Maja.`],
     ime:       () => [false, 'Upiši ime i prezime.'],
     salon:     () => [false, 'Prvo se prijavi u salon.'],
-    nepoznato: () => [false, 'Baza ne odgovara. Provjeri internet i pogledaj je li ime na popisu prije novog pokušaja.'],
+    nepoznato: () => [false, 'Baza ne odgovara. Provjeri internet i pogledaj popis prije novog pokušaja.'],
     greska:    () => [false, 'Nije spremljeno. Provjeri internet pa pokušaj ponovno.'],
   };
-  const dodaj = async () => {
-    if (brava.current) return;
+  const spremi = async posao => {
+    if (brava.current) return false;
     brava.current = true; setRadi(true); setPoruka(null);
-    const r = await spremiPraktikanticu({db:__db, put:FB_PATH+'/staff', ime, salonId, id:uid(), at:new Date().toISOString()});
+    const r = await posao();
     const [ok, tekst] = PORUKE[r.status](r.name);
     brava.current = false; setRadi(false); setPoruka({ok, tekst});
-    if (ok) { setIme(''); setOtvoreno(false); }
+    return ok;
   };
-  const gumb = {padding:'12px 16px',borderRadius:12,fontSize:15,fontWeight:700,cursor:'pointer'};
+  const put = FB_PATH+'/staff';
+  const dodaj = async () => { if (await spremi(() => spremiPraktikanticu({db:__db, put, ime, salonId, id:uid(), at:new Date().toISOString()}))) setIme(''); };
+  const prikaz = (s, sakrij) => {
+    if (sakrij && !confirm(`Makni ${s.name} s popisa? Njezin dosadašnji promet ostaje, a možeš je kasnije vratiti.`)) return;
+    spremi(() => spremiPrikazPraktikantice({db:__db, put, id:s.id, salonId, sakrij, name:s.name}));
+  };
+  const sve = (data.staff||[]).filter(s => s && s.salonId===salonId && roleOn(s, todayZagreb())==='praktikantica');
+  const red = s => (
+    <div key={s.id} className="salon-list-item">
+      <strong style={{flex:1,color:s.hidden?'var(--soft)':'inherit'}}>{s.name}</strong>
+      <button className="btn btn-outline btn-sm" disabled={radi} onClick={()=>prikaz(s, !s.hidden)}>{s.hidden?'Vrati na popis':'Makni s popisa'}</button>
+    </div>
+  );
+  const rade = sve.filter(s=>!s.hidden), maknute = sve.filter(s=>s.hidden);
   return (
-    <div style={{width:'100%',maxWidth:460,marginTop:20,marginBottom:'auto'}}>
-      {poruka && <div role="status" style={{marginBottom:12,padding:'10px 14px',borderRadius:10,fontSize:14,lineHeight:1.45,textAlign:'center',background:poruka.ok?'#E8F5E9':'#FDECEA',color:poruka.ok?'#1B5E20':'#8E2A20'}}>{poruka.tekst}</div>}
-      {!otvoreno
-        ? <button onClick={()=>{setOtvoreno(true); setPoruka(null);}} style={{...gumb,width:'100%',background:'transparent',color:'#fff',border:'1.5px dashed rgba(255,255,255,0.5)'}}>+ Dodaj praktikanticu</button>
-        : <div style={{background:'rgba(255,255,255,0.08)',borderRadius:14,padding:16}}>
-            <label htmlFor="nova-praktikantica" style={{display:'block',color:'#fff',fontSize:14,fontWeight:700,marginBottom:8}}>Nova praktikantica, salon {salonIme}</label>
-            <input id="nova-praktikantica" value={ime} autoFocus autoComplete="off" placeholder="Ime i prezime" maxLength={60}
-              onChange={e=>setIme(e.target.value)} onKeyDown={e=>{ if(e.key==='Enter') dodaj(); }}
-              style={{width:'100%',padding:'12px 14px',border:'none',borderRadius:10,fontSize:16,marginBottom:12,background:'#fff',color:'#222'}}/>
-            <div style={{display:'flex',gap:10}}>
-              <button onClick={dodaj} disabled={radi} style={{...gumb,flex:1,border:'none',background:'#fff',color:'#222',opacity:radi?0.6:1}}>{radi?'Spremam…':'Dodaj'}</button>
-              <button onClick={()=>{setOtvoreno(false); setIme(''); setPoruka(null);}} disabled={radi} style={{...gumb,background:'transparent',color:'#fff',border:'1.5px solid rgba(255,255,255,0.5)'}}>Odustani</button>
-            </div>
-          </div>}
+    <div className="card">
+      <div className="card-title">🎓 Praktikantice, {salonIme}</div>
+      <label htmlFor="nova-praktikantica" style={{display:'block',fontSize:14,fontWeight:600,marginBottom:6}}>Dodaj praktikanticu</label>
+      <div style={{display:'flex',gap:10,flexWrap:'wrap',marginBottom:16}}>
+        <input id="nova-praktikantica" value={ime} autoComplete="off" placeholder="Ime i prezime" maxLength={60}
+          onChange={e=>setIme(e.target.value)} onKeyDown={e=>{ if(e.key==='Enter') dodaj(); }}
+          style={{flex:'1 1 200px',padding:'10px 12px',border:'1.5px solid var(--border)',borderRadius:8,fontSize:15,fontFamily:'inherit',background:'#fff',color:'var(--ink-text)'}}/>
+        <button className="btn btn-primary" onClick={dodaj} disabled={radi} style={{opacity:radi?0.6:1}}>{radi?'Spremam…':'+ Dodaj'}</button>
+      </div>
+      {poruka && <div role="status" style={{marginBottom:16,padding:'10px 14px',borderRadius:8,fontSize:14,lineHeight:1.45,background:poruka.ok?'#E8F5E9':'#FDECEA',color:poruka.ok?'#1B5E20':'#8E2A20'}}>{poruka.tekst}</div>}
+      <div style={{fontSize:14,fontWeight:600,marginBottom:8}}>Na popisu ({rade.length})</div>
+      {rade.length ? rade.map(red) : <p style={{fontSize:14,color:'var(--soft)'}}>Na popisu još nema praktikantica.</p>}
+      {maknute.length>0 && <React.Fragment>
+        <div style={{fontSize:14,fontWeight:600,margin:'16px 0 8px'}}>Maknute s popisa ({maknute.length})</div>
+        {maknute.map(red)}
+      </React.Fragment>}
     </div>
   );
 }
@@ -6702,14 +6745,12 @@ function DodajPraktikanticu({ salonId, salonIme }) {
 // OGRANIČENO NA FRONTEND (Opcija A, odluka vlasnice 29.7.2026): identitet = PIN po djelatnici,
 // filtrira se na prijavljeni salon + današnji datum (Europe/Zagreb) + vlastite zapise.
 // NAPOMENA: podaci su u pregledniku pa ovo nije neprobojna zaštita (nema backenda). Admin vidi sve.
-function ProvjeraDjelatnica({ data, salonId, saveData, onRefresh, activeStaff }) {
+function ProvjeraDjelatnica({ data, salonId, saveData, onRefresh }) {
   const [pin, setPin]   = useState('');
   const [me, setMe]     = useState(null);   // identificirana djelatnica (iz PIN-a)
   const [err, setErr]   = useState('');
   const [flagId, setFlagId] = useState(null); // zapis za koji se prijavljuje neslaganje
   const [flagNote, setFlagNote] = useState('');
-  // Kad se gore zamijeni cura ("Tko unosi?"), resetiraj Provjeru → traži PIN nove cure.
-  useEffect(()=>{ setMe(null); setPin(''); setErr(''); }, [activeStaff]);
 
   const todayStr  = todayZagreb();
   const salonName = (data.salons.find(s=>s.id===salonId)||{}).name || salonId;
@@ -7903,7 +7944,7 @@ function App({ initialData }) {
   const refresh = useCallback(d=>setData(d),[]);
   // Admin kod se traži SVAKI put (ne pamti se) — vlasnica je izričito tako tražila.
   const [adminUnlocked, setAdminUnlocked] = useState(false);
-  const logout  = () => { clearSession(); try{sessionStorage.removeItem('hyp_admin_unlock'); sessionStorage.removeItem('hypnotic_active_staff');}catch(e){} setAdminUnlocked(false); setSalonId(null); };
+  const logout  = () => { clearSession(); try{sessionStorage.removeItem('hyp_admin_unlock');}catch(e){} setAdminUnlocked(false); setSalonId(null); };
   // Klizni rok: pri svakom otvaranju produži zapamćenu prijavu (aktivno korištenje → ostaje prijavljena do ručne odjave).
   useEffect(()=>{ if(salonId) writeSession(salonId); }, [salonId]);
   // Prati je li uređaj stvarno prijavljen u (zaključanu) bazu — inače spremanje ne radi.
@@ -7948,20 +7989,6 @@ function App({ initialData }) {
     vref.on('value', onVer);
     return () => vref.off('value', onVer);
   }, [dbAuthed]);
-
-  // ── Aktivna djelatnica (tko unosi) + auto-povratak nakon 2 min neaktivnosti ──
-  const [activeStaff, setActiveStaff] = useState(()=>{ try{return sessionStorage.getItem('hypnotic_active_staff')||'';}catch(e){return '';} });
-  const setActive = (name) => { setActiveStaff(name); try{ name?sessionStorage.setItem('hypnotic_active_staff',name):sessionStorage.removeItem('hypnotic_active_staff'); }catch(e){} };
-  const IDLE_MS = 120000; // 2 minute
-  useEffect(() => {
-    if (!salonId || salonId==='all') return; // samo za saloni-prijavu (cure), ne za admina
-    let t;
-    const reset = () => { clearTimeout(t); t = setTimeout(()=>setActive(''), IDLE_MS); };
-    const evs = ['pointerdown','keydown','click','touchstart'];
-    evs.forEach(e=>window.addEventListener(e, reset, {passive:true}));
-    reset();
-    return () => { clearTimeout(t); evs.forEach(e=>window.removeEventListener(e, reset)); };
-  }, [salonId, activeStaff]);
 
   // Ref na trenutne podatke (za sync handler — da sačuva lokalne nespremljene unose)
   const dataRef = useRef(data);
@@ -8023,8 +8050,7 @@ function App({ initialData }) {
     return () => ref.off('value', handler);
   }, []);
 
-  // Pri svakoj prijavi zaboravi zadnju djelatnicu → uvijek se ponovno prikaže popis "Tko unosi?"
-  const afterLogin = id => { setActive(''); setSalonId(id); setTab(id==='all'?'financije':'unos'); };
+  const afterLogin = id => { setSalonId(id); setTab(id==='all'?'financije':'unos'); };
   if (!salonId) return <LoginScreen data={data} onLogin={afterLogin}/>;
   // TRAŽI PRIJAVU U BAZU: ako uređaj ima sesiju ali NIJE prijavljen u Firebase (dbAuthed===false),
   // prikaži login da se ponovno prijavi lozinkom — nema više rada "mimo baze" (tiho gubljenje).
@@ -8074,31 +8100,8 @@ function App({ initialData }) {
         <div className="salon-badge">
           <span className="salon-dot" style={{background:salonId==='all'?'var(--gold)':salonColor}}></span>
           <span className="salon-name-display" title="Klikni za odjavu" onClick={logout}>{salonLabel} ▸ Odjava</span>
-          {salonId!=='all' && activeStaff && (
-            <span onClick={()=>setActive('')} title="Promijeni djelatnicu"
-              style={{marginLeft:10,fontSize:12,background:'rgba(255,255,255,0.18)',color:'#fff',padding:'3px 10px',borderRadius:12,cursor:'pointer',whiteSpace:'nowrap'}}>
-              👤 {activeStaff.split(' ')[0]} ▾
-            </span>
-          )}
         </div>
       </div>
-
-      {/* Prijava djelatnice: tko unosi (vraća se ovamo nakon 2 min neaktivnosti) */}
-      {salonId!=='all' && !activeStaff && (
-        <div style={{position:'fixed',inset:0,background:'rgba(26,26,46,0.97)',zIndex:2000,display:'flex',flexDirection:'column',alignItems:'center',overflowY:'auto',padding:24}}>
-          <div style={{color:'#fff',fontSize:22,fontWeight:800,marginTop:'auto',marginBottom:6}}>Tko unosi?</div>
-          <div style={{color:'#bbb',fontSize:14,marginBottom:24,textAlign:'center',lineHeight:1.5}}>Odaberi svoje ime za nastavak.<br/>Nakon 2 min neaktivnosti aplikacija se vraća ovamo.</div>
-          <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:12,width:'100%',maxWidth:460}}>
-            {(data.staff||[]).filter(s=>(!s.salonId||s.salonId===salonId) && !s.hidden).map(s=>(
-              <button key={s.id||s.name} onClick={()=>setActive(s.name)}
-                style={{padding:'16px 12px',borderRadius:12,border:'none',background:salonColor,color:'#fff',fontSize:16,fontWeight:700,cursor:'pointer'}}>
-                {s.name}
-              </button>
-            ))}
-          </div>
-          <DodajPraktikanticu salonId={salonId} salonIme={salonLabel}/>
-        </div>
-      )}
 
       <div className="nav-bar">
         {tabs.map(([k,l])=>(
@@ -8107,10 +8110,10 @@ function App({ initialData }) {
       </div>
       <div className="main">
         {tab==='financije'   && <FinancijskiAgent data={data} salonId={salonId} onRefresh={refresh}/>}
-        {tab==='unos'        && <NoviUnos    data={data} salonId={salonId} onRefresh={refresh} activeStaff={activeStaff}/>}
+        {tab==='unos'        && <NoviUnos    data={data} salonId={salonId} onRefresh={refresh}/>}
         {tab==='pregled'     && <Pregled     data={data} salonId={salonId} onRefresh={refresh}/>}
         {tab==='statistike'  && <Statistike  data={data} salonId={salonId}/>}
-        {tab==='klijentice'  && <Klijentice  data={data} salonId={salonId} onRefresh={refresh} activeStaff={activeStaff}/>}
+        {tab==='klijentice'  && <Klijentice  data={data} salonId={salonId} onRefresh={refresh}/>}
         {tab==='skladiste'   && <Skladiste   data={data} salonId={salonId} onRefresh={refresh}/>}
         {tab==='troskovi'    && <Troskovi    data={data} salonId={salonId} onRefresh={refresh}/>}
         {tab==='provjera'    && <Provjera    data={data} salonId={salonId} saveData={saveData} onRefresh={refresh}/>}

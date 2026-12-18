@@ -5,12 +5,12 @@ import { readFileSync } from 'node:fs';
 
 // Testira pravi kod iz index.html (blok između oznaka), bez kopije logike.
 const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-const OD = '// [PRAKTIKANTICA-NA-PRIJAVI:POČETAK]', DO = '// [PRAKTIKANTICA-NA-PRIJAVI:KRAJ]';
+const OD = '// [PRAKTIKANTICE:POČETAK]', DO = '// [PRAKTIKANTICE:KRAJ]';
 function ucitaj() {
   const a = html.indexOf(OD), b = html.indexOf(DO);
   assert.ok(a > 0 && b > a, 'blok koda mora postojati u index.html');
   const s = { Date, setTimeout, clearTimeout, Promise, Error };
-  vm.runInNewContext(html.slice(a, b) + '\nthis.ukljuci=ukljuciPraktikanticu;this.spremi=spremiPraktikanticu;', s);
+  vm.runInNewContext(html.slice(a, b) + '\nthis.ukljuci=ukljuciPraktikanticu;this.spremi=spremiPraktikanticu;this.prikazi=prikaziPraktikanticu;this.spremiPrikaz=spremiPrikazPraktikantice;this.naPopisu=djelatniceSalona;this.nadji=nadjiDjelatnicu;', s);
   return s;
 }
 const cisto = x => JSON.parse(JSON.stringify(x));
@@ -121,9 +121,78 @@ test('bez baze, kod odbijenog upisa i kod šutnje javlja grešku, nikad „dodan
   assert.equal((await spremi({ ...o, db: baza(EKIPA, { sutnja: true }), cekaj: 20 })).status, 'nepoznato');
 });
 
-test('gumb postoji na ekranu „Tko unosi?” i koristi ovo spremanje', () => {
-  const a = html.indexOf('>Tko unosi?</div>'), b = html.indexOf('<div className="nav-bar">', a);
-  const ekran = html.slice(a, b);
-  assert.match(ekran, /<DodajPraktikanticu\b/);
-  assert.match(html, /function DodajPraktikanticu\(/);
+test('osoba dodijeljena u oba salona je već na popisu', () => {
+  const oba = [...EKIPA, { id: 'o', name: 'OLGA OBA', role: 'praktikantica', salonId: 'all' }];
+  assert.equal(ucitaj().ukljuci(oba, 'Olga Oba', 'savska', meta).status, 'postoji');
+});
+
+test('praktikantica svog salona se može maknuti s popisa i vratiti, bez brisanja', () => {
+  const { prikazi } = ucitaj();
+  const ekipa = [...EKIPA, { id: 'e', name: 'EVA NOVA', role: 'praktikantica', salonId: 'savska' }];
+  const r = cisto(prikazi(ekipa, 'e', 'savska', true));
+  assert.equal(r.status, 'maknuta'); assert.equal(r.name, 'EVA NOVA');
+  assert.equal(r.staff.length, 5); assert.deepEqual(r.staff[4], { ...ekipa[4], hidden: true });
+  assert.deepEqual(r.staff.slice(0, 4), EKIPA);
+  const v = cisto(prikazi(r.staff, 'e', 'savska', false));
+  assert.equal(v.status, 'vracena'); assert.equal(v.staff[4].hidden, false);
+});
+
+test('salon ne može maknuti djelatnicu, osobu iz drugog salona, nepoznatu ni raditi bez salona', () => {
+  const { prikazi } = ucitaj();
+  for (const id of ['a', 'd', 'nema']) {
+    const r = cisto(prikazi(EKIPA, id, 'savska', true));
+    assert.equal(r.status, 'maja'); assert.equal(r.staff, null);
+  }
+  assert.equal(prikazi(EKIPA, 'b', 'all', true).status, 'salon');
+});
+
+test('micanje s popisa ide transakcijom nad popisom iz baze', async () => {
+  const { spremiPrikaz } = ucitaj();
+  const noviji = [...EKIPA, { id: 'e', name: 'EVA NOVIJA', role: 'praktikantica', salonId: 'savska' }];
+  const b = baza(noviji);
+  const r = await spremiPrikaz({ db: b, put: 'sint/staff', id: 'e', salonId: 'savska', sakrij: true });
+  assert.equal(r.status, 'maknuta'); assert.equal(b.lokalno, false);
+  assert.equal(b.stanje.length, 5); assert.equal(b.stanje[4].hidden, true);
+  assert.equal((await spremiPrikaz({ db: null, put: 'x', id: 'e', salonId: 'savska', sakrij: true })).status, 'greska');
+});
+
+test('u polju Djelatnica nude se samo vidljive osobe tog salona', () => {
+  const { naPopisu } = ucitaj();
+  const ekipa = [...EKIPA, { id: 'o', name: 'OLGA OBA', salonId: 'all' }, { id: 'p', name: 'PIA BEZ SALONA' }];
+  assert.deepEqual(cisto(naPopisu(ekipa, 'savska')).map(s => s.id), ['a', 'o', 'p']);
+  assert.deepEqual(cisto(naPopisu(ekipa, 'dobojska')).map(s => s.id), ['d', 'o', 'p']);
+  assert.deepEqual(cisto(naPopisu(null, 'savska')), []);
+});
+
+test('unos prihvaća samo ime s popisa i sprema ga točno kako je upisano u popisu', () => {
+  const { nadji } = ucitaj();
+  for (const ime of ['ANA TESTIĆ', 'ana testic', ' Ana  Testić ']) assert.equal(nadji(EKIPA, ime, 'savska').name, 'ANA TESTIĆ');
+  for (const ime of ['', '   ', 'Ana', 'Cvita Stara', 'Dora Druga', 'Netko Treći', undefined]) assert.equal(nadji(EKIPA, ime, 'savska'), null);
+});
+
+// ── Izgled i povezanost ekrana ──
+const dio = (od, do_) => { const a = html.indexOf(od), b = html.indexOf(do_, a); assert.ok(a > 0 && b > a, od); return html.slice(a, b); };
+
+test('ekrana „Tko unosi?” više nema, ni povratka nakon neaktivnosti', () => {
+  assert.doesNotMatch(html, /Tko unosi/);
+  assert.doesNotMatch(html, /\bactiveStaff\b|hypnotic_active_staff/);
+});
+
+test('Novi unos ne sprema bez djelatnice s popisa', () => {
+  const unos = dio('function NoviUnos(', 'function Pregled(');
+  const provjera = unos.slice(unos.indexOf('const handleSave'), unos.indexOf('const salonColor'));
+  assert.match(provjera, /nadjiDjelatnicu\(data\.staff, form\.staff, salonId\)/);
+  assert.ok(provjera.indexOf('nadjiDjelatnicu') < provjera.indexOf('doSave(null)'));
+  assert.match(unos, /suggestions=\{staffOptions\}[^>]*showAll/);
+});
+
+test('praktikantice se uređuju u Postavkama salona', () => {
+  const p = dio('function Postavke(', '// ─── Email reminder template');
+  assert.match(p, /\['services','✨ Usluge'\],\['praktikantice','🎓 Praktikantice'\]/);
+  assert.match(p, /tab==='praktikantice' && !isAdmin && <PraktikanticeSalona\b/);
+});
+
+test('nazivi kategorija i usluga u cjeniku imaju tamnu boju', () => {
+  const p = dio('{catList.map(cat=>{', '➕ Nova kategorija');
+  assert.match(p, /<div key=\{cat\} style=\{\{color:'var\(--ink-text\)'/);
 });
